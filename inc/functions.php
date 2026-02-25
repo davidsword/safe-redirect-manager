@@ -16,9 +16,26 @@
 function srm_get_redirects( $args = array(), $hard = false ) {
 	$default_max_redirects = srm_get_max_redirects();
 	$transient_key         = '_srm_redirects_' . $default_max_redirects;
-	$redirects             = get_transient( $transient_key );
+	$backup_key            = '_srm_redirects_backup_' . $default_max_redirects;
+	$lock_key              = '_srm_redirects_lock_' . $default_max_redirects;
+	$redirects             = $hard ? false : get_transient( $transient_key );
 
-	if ( $hard || false === $redirects ) {
+	if ( false === $redirects ) {
+
+		if ( ! $hard ) {
+			// Prevent a thundering herd: when the cache is cold, many concurrent
+			// frontend requests would each kick off the expensive DB rebuild.
+			// wp_cache_add() is atomic on external object caches (Redis/Memcached)
+			// used by enterprise sites, so only one process wins the lock.
+			$lock_acquired = wp_cache_add( $lock_key, 1, '', 30 );
+
+			if ( ! $lock_acquired ) {
+				// Another process is already rebuilding. Return the last known
+				// good data (stale-while-revalidate) to avoid hammering the DB.
+				$backup = get_transient( $backup_key );
+				return false !== $backup ? $backup : array();
+			}
+		}
 
 		$redirects = array();
 
@@ -83,6 +100,15 @@ function srm_get_redirects( $args = array(), $hard = false ) {
 
 		// Set transient to 30 days to remove old transients if the max redirects changes.
 		set_transient( $transient_key, $redirects, 30 * DAY_IN_SECONDS );
+
+		// Keep a long-lived backup for stale-while-revalidate during future cache
+		// misses. srm_flush_cache() only deletes the primary transient, leaving
+		// this intact so concurrent non-lock-holders have data to return.
+		set_transient( $backup_key, $redirects, 365 * DAY_IN_SECONDS );
+
+		if ( ! $hard ) {
+			wp_cache_delete( $lock_key );
+		}
 	}
 
 	return $redirects;
